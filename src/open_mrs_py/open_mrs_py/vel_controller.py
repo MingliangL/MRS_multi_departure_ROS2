@@ -43,6 +43,7 @@ class VelController(Node):
     # l_flag = -1 # indicates which robot is trying to leave
     v_max = 5.0
     w_max = 5.0
+    xzd = None
 
     v_0 = 0.5
     theta_f = 0.0
@@ -50,7 +51,10 @@ class VelController(Node):
     k_v = 5.0
     k_rho = 0.2
     max_d = 2.0
+    min_d = 0.18
     epsilon = 0.1
+    epsilon_R = 0.5
+    epsilon_d = 0.1
     ke1 = 3.0
     ke2 = 20.0
     # min_d = 0.4
@@ -83,6 +87,8 @@ class VelController(Node):
         self.rel_th = [0.0]*(self.num_robot)
         self.work_mode = [0]*(self.num_robot)
         self.connection = [0]*(self.num_robot)
+        self.xzd = [[0.0 for _ in range(2)] for _ in range(self.num_robot)]
+        self.init_xzd()
 
         self.x_h = [0.0]*(self.num_robot)
         self.y_h = [0.0]*(self.num_robot)
@@ -199,7 +205,8 @@ class VelController(Node):
             self.cmd_vel_pub_.publish(msg)
             return 
 
-        delta = self.pJpz()
+        # delta = self.pJpz()
+        delta = self.pFpz()
 
         # self.get_logger().info(f'Turtlebot{self.self_idx}: {self.connection}, {self.mode}, {delta}')
         
@@ -219,6 +226,8 @@ class VelController(Node):
         self.cmd_vel_pub_.publish(msg)
         self.pub_eso()
 
+
+    # Consensus cost gradient 
     def pJpz(self): 
         delta = [0.0, 0.0]
 
@@ -244,6 +253,27 @@ class VelController(Node):
         return delta 
 
 
+    # Formation cost gradient
+    def pFpz(self):
+        delta = [0.0, 0.0]
+
+        for i in range(self.num_robot): 
+            # if self.connection[i] == 0 or self.self_idx == i:
+            #     continue
+            if self.self_idx == i:
+                continue
+
+            zd = [0.0, 0.0]
+            # pJ1 = self.pJ_cp(i)
+            pJ2 = self.pJ_ca(i)
+            zd[0] = self.xzd[i][0] - self.xzd[self.self_idx][0]
+            zd[1] = self.xzd[i][1] - self.xzd[self.self_idx][1]
+            delta[0] += (self.x_h[i] + zd[0]) + pJ2[0]
+            delta[1] += (self.y_h[i] + zd[1]) + pJ2[1]
+
+        return delta
+
+
     def dObserver(self):
         for i in range(self.num_robot):
             if self.self_idx == i:
@@ -266,15 +296,15 @@ class VelController(Node):
                 continue
             else: 
                 if i == leader_idx:
-                    xd -= self.ke1*(self.x_h[i] + self.rel_x[i])
-                    yd -= self.ke1*(self.y_h[i] + self.rel_y[i])
-                    vxd -= self.ke2*(self.x_h[i] + self.rel_x[i])
-                    vyd -= self.ke2*(self.y_h[i] + self.rel_y[i])
+                    xd -= self.ke1*(self.x_h[i] - self.rel_x[i])
+                    yd -= self.ke1*(self.y_h[i] - self.rel_y[i])
+                    vxd -= self.ke2*(self.x_h[i] - self.rel_x[i])
+                    vyd -= self.ke2*(self.y_h[i] - self.rel_y[i])
                 else:
-                    xd -= self.ke1*(self.x_h[leader_idx]-self.x_hi[i][leader_idx] + self.rel_x[i])
-                    yd -= self.ke1*(self.y_h[leader_idx]-self.y_hi[i][leader_idx] + self.rel_y[i])
-                    vxd -= self.ke2*(self.x_h[leader_idx]-self.x_hi[i][leader_idx] + self.rel_x[i])
-                    vyd -= self.ke2*(self.y_h[leader_idx]-self.y_hi[i][leader_idx] + self.rel_y[i])
+                    xd -= self.ke1*(self.x_h[leader_idx]-self.x_hi[i][leader_idx] - self.rel_x[i])
+                    yd -= self.ke1*(self.y_h[leader_idx]-self.y_hi[i][leader_idx] - self.rel_y[i])
+                    vxd -= self.ke2*(self.x_h[leader_idx]-self.x_hi[i][leader_idx] - self.rel_x[i])
+                    vyd -= self.ke2*(self.y_h[leader_idx]-self.y_hi[i][leader_idx] - self.rel_y[i])
 
         return xd, yd, vxd, vyd
 
@@ -359,8 +389,55 @@ class VelController(Node):
         dy_o = dx*m.sin(theta) + dy*m.cos(theta)
         
         return dx_o, dy_o
-    
 
+
+    def init_xzd(self):
+        ## Square shape formation
+        # self.xzd[0][0] = -0.5
+        # self.xzd[0][1] = -0.5
+        # self.xzd[1][0] = -0.5
+        # self.xzd[1][1] = 0.5
+        # self.xzd[2][0] = 0.5
+        # self.xzd[2][1] = 0.5
+        # self.xzd[3][0] = 0.5
+        # self.xzd[3][1] = -0.5
+        # self.xzd[4][0] = 0.0
+        # self.xzd[4][1] = 0.0
+
+        ## Line shape formation
+        for i in range(self.num_robot):
+            self.xzd[i][0] = i*1.2
+            self.xzd[i][1] = 0.0
+
+
+    # Connectivity preservation gradient
+    def pJ_cp(self, idx):
+        delta = [0.0, 0.0]
+        if self.rho[idx] < self.max_d - self.epsilon_R:
+            return delta
+
+        delta[0] = 2.0*self.rel_x[idx]*(self.rho[idx]-self.max_d+self.epsilon_R)/pow(self.max_d - self.rho[idx], 2) + \
+            2.0*self.rel_x[idx]*pow(self.rho[idx]-self.max_d+self.epsilon_R, 2)/pow(self.max_d - self.rho[idx], 3)/self.rho[idx]
+        delta[1] = 2.0*self.rel_y[idx]*(self.rho[idx]-self.max_d+self.epsilon_R)/pow(self.max_d - self.rho[idx], 2) + \
+            2.0*self.rel_y[idx]*pow(self.rho[idx]-self.max_d+self.epsilon_R, 2)/pow(self.max_d - self.rho[idx], 3)/self.rho[idx]
+
+        return delta
+
+
+    # Collision avoidance gradient
+    def pJ_ca(self, idx):
+        delta = [0.0, 0.0]
+        if self.rho[idx] > self.min_d + self.epsilon_d:
+            return delta
+
+        delta[0] = -2.0*self.rel_x[idx]*(self.min_d-self.rho[idx]+self.epsilon_d)/pow(self.rho[idx]-self.min_d, 2)/self.rho[idx] - \
+            2.0*self.rel_x[idx]*pow(self.min_d-self.rho[idx]+self.epsilon_d, 2)/pow(self.rho[idx]-self.min_d, 3)/self.rho[idx]
+        delta[1] = -2.0*self.rel_y[idx]*(self.min_d-self.rho[idx]+self.epsilon_d)/pow(self.rho[idx]-self.min_d, 2)/self.rho[idx] - \
+            2.0*self.rel_y[idx]*pow(self.min_d-self.rho[idx]+self.epsilon_d, 2)/pow(self.rho[idx]-self.min_d, 3)/self.rho[idx]
+
+        return delta
+
+    
 
 def main(args=None):
     rclpy.init(args=args)
