@@ -25,7 +25,8 @@ class VelController(Node):
     self_idx = 0
     num_robot = 0
     self_frame = "mec_car"
-    timer_period = 2.0/100.0
+    timer_period = 1.0/100.0
+    tk = 0
 
     # 2 lowest bits are used to indicate the leaving state of the robot, 6 high bits 
     # indicate robot indices
@@ -51,10 +52,10 @@ class VelController(Node):
     k_v = 5.0
     k_rho = 0.2
     max_d = 2.0
-    min_d = 0.18
+    min_d = 0.05
     epsilon = 0.1
     epsilon_R = 0.5
-    epsilon_d = 0.1
+    epsilon_d = 0.3
     ke1 = 3.0
     ke2 = 20.0
     # min_d = 0.4
@@ -137,7 +138,8 @@ class VelController(Node):
         mode_msg = Int32()
         if (msg.data>>2)==self.self_idx:
             return
-        
+
+        # Update the work mode of the robot that sent the alert message, and update the mode of this robot if connected to the leaving robot        
         for idx, state in enumerate(self.work_mode):
             if (msg.data>>2) == idx:
                 self.work_mode[idx] = msg.data & 0x0003
@@ -177,20 +179,14 @@ class VelController(Node):
 
     def vel_control(self):
         msg = Twist()
-        # connected = Int32MultiArray()
 
         if self.mode == Modes.LEFT.value:
             self.cmd_vel_pub_.publish(msg)
             self.connection = [0]*(self.num_robot)
-            # connected.data = self.connection
-            # self.connection_pub_.publish(connected)
-            # self.mode_pub_.publish(Int32(data=self.mode))
             return 
         
         self.get_relative_pos()
         self.dObserver()
-        # connected.data = self.connection
-        # self.connection_pub_.publish(connected)
 
         if self.mode == Modes.LEAVING.value:
             if self.is_connected(): 
@@ -207,8 +203,6 @@ class VelController(Node):
 
         # delta = self.pJpz()
         delta = self.pFpz()
-
-        # self.get_logger().info(f'Turtlebot{self.self_idx}: {self.connection}, {self.mode}, {delta}')
         
         if self.mode == Modes.WORKING.value: 
             msg.linear.x = -self.k_v*(delta[0]*m.cos(self.theta) + delta[1]*m.sin(self.theta))
@@ -222,6 +216,11 @@ class VelController(Node):
         #     msg.linear.x = self.v_max*m.sign(msg.linear.x)
         # if m.abs(msg.linear.y) > m.abs(self.v_max): 
         #     msg.linear.y = self.v_max*m.sign(msg.linear.y)
+
+        ## Delayed start to let DESO converge first
+        # if self.tk < 300:
+        #     self.tk = self.tk+1
+        #     return
 
         self.cmd_vel_pub_.publish(msg)
         self.pub_eso()
@@ -264,12 +263,39 @@ class VelController(Node):
                 continue
 
             zd = [0.0, 0.0]
-            # pJ1 = self.pJ_cp(i)
-            pJ2 = self.pJ_ca(i)
+            # pJ1 = self.pJ_ca(i)
+            pJ1 = [0.0, 0.0]
             zd[0] = self.xzd[i][0] - self.xzd[self.self_idx][0]
             zd[1] = self.xzd[i][1] - self.xzd[self.self_idx][1]
-            delta[0] += (self.x_h[i] + zd[0]) + pJ2[0]
-            delta[1] += (self.y_h[i] + zd[1]) + pJ2[1]
+
+            if self.connection[i] == 0:
+                delta[0] += (self.x_h[i] + zd[0])
+                delta[1] += (self.y_h[i] + zd[1])
+                # continue
+            else:
+                delta[0] += 0.3*(self.rel_x[i] + zd[0]) + 0.5*pJ1[0]
+                delta[1] += 0.3*(self.rel_y[i] + zd[1]) + 0.5*pJ1[1]
+                keep_edge = True
+                neibrs = [
+                    idx for idx in range(self.num_robot)
+                    if idx != self.self_idx and self.connection[idx]
+                ]
+                for neibr_i in neibrs:
+                    if neibr_i == i:
+                        continue
+                    dx = self.rel_x[neibr_i] - self.rel_x[i]
+                    dy = self.rel_y[neibr_i] - self.rel_y[i]
+                    if dx**2 + dy**2 <= (self.max_d-self.epsilon)**2:
+                        keep_edge = False
+                        break
+
+                if keep_edge:
+                # if not self.is_connected():
+                    # if self.self_idx == 1:
+                    #     self.get_logger().info(f"mec_car{self.self_idx}: keep connection with {i}")
+                    pJ2 = self.pJ_cp(i)
+                    delta[0] += pJ2[0]
+                    delta[1] += pJ2[1]
 
         return delta
 
@@ -310,18 +336,27 @@ class VelController(Node):
 
                 
     def is_connected(self): 
-        """ Check if all the neighbors are within the distance of half of the communication range. 
-            Did not choose to construct the graph Laplacian to save computational power. 
-        """
-        connected  = True
-        for idx, distance in enumerate(self.rho):
-            if self.connection[idx] == 0:
-                continue
-            if distance >= (self.max_d-self.epsilon)/2.0:
-                connected = False
-                break 
+        """Check whether the robots connected to self form a connected subgraph."""
+        neighbors = [
+            idx for idx in range(self.num_robot)
+            if idx != self.self_idx and self.connection[idx]
+        ]
+        if len(neighbors) <= 1:
+            return True
 
-        return connected
+        adjacency = m.zeros((len(neighbors), len(neighbors)))
+        for i, robot_i in enumerate(neighbors):
+            for j in range(i + 1, len(neighbors)):
+                robot_j = neighbors[j]
+                dx = self.rel_x[robot_i] - self.rel_x[robot_j]
+                dy = self.rel_y[robot_i] - self.rel_y[robot_j]
+                if dx**2 + dy**2 <= (self.max_d-self.epsilon)**2:
+                    adjacency[i, j] = 1.0
+                    adjacency[j, i] = 1.0
+
+        laplacian = m.diag(adjacency.sum(axis=1)) - adjacency
+        algebraic_connectivity = m.linalg.eigvalsh(laplacian)[1]
+        return bool(algebraic_connectivity > 1e-9)
     
 
     def get_relative_pos(self):
@@ -336,8 +371,6 @@ class VelController(Node):
         qz = tf_.transform.rotation.z
         qw = tf_.transform.rotation.w
         self.theta = self.yaw_from_quat(qx, qy, qz, qw)
-        # self.get_logger().info(f'theta{self.self_idx}: {self.theta}')
-        # self.get_logger().info(f'{"{:.2f}".format(tf_.transform.translation.x)}, {"{:.2f}".format(tf_.transform.translation.y)}')
 
         for idx, frame in enumerate(self.other_frame):
             if idx == self.self_idx:
@@ -358,8 +391,6 @@ class VelController(Node):
             self.rel_y[idx] = -tf_.transform.translation.y
             self.rel_x[idx], self.rel_y[idx] = self.to_odom_frame(self.rel_x[idx], self.rel_y[idx], self.theta)
             self.rel_th[idx] = -self.yaw_from_quat(qx, qy, qz, qw)
-
-            # self.get_logger().info(f'Turtlebot{self.self_idx}: rel_th[{idx}] = {self.rel_th[idx]}')
 
             self.rho[idx] = math.sqrt(self.rel_x[idx]**2+self.rel_y[idx]**2) 
 
@@ -413,7 +444,7 @@ class VelController(Node):
     # Connectivity preservation gradient
     def pJ_cp(self, idx):
         delta = [0.0, 0.0]
-        if self.rho[idx] < self.max_d - self.epsilon_R:
+        if self.rho[idx] < self.max_d - self.epsilon_R or self.rho[idx] < 1e-9:
             return delta
 
         delta[0] = 2.0*self.rel_x[idx]*(self.rho[idx]-self.max_d+self.epsilon_R)/pow(self.max_d - self.rho[idx], 2) + \
@@ -427,13 +458,17 @@ class VelController(Node):
     # Collision avoidance gradient
     def pJ_ca(self, idx):
         delta = [0.0, 0.0]
-        if self.rho[idx] > self.min_d + self.epsilon_d:
+        if self.rho[idx] > self.min_d + self.epsilon_d or self.rho[idx] < 1e-9:
             return delta
 
         delta[0] = -2.0*self.rel_x[idx]*(self.min_d-self.rho[idx]+self.epsilon_d)/pow(self.rho[idx]-self.min_d, 2)/self.rho[idx] - \
             2.0*self.rel_x[idx]*pow(self.min_d-self.rho[idx]+self.epsilon_d, 2)/pow(self.rho[idx]-self.min_d, 3)/self.rho[idx]
         delta[1] = -2.0*self.rel_y[idx]*(self.min_d-self.rho[idx]+self.epsilon_d)/pow(self.rho[idx]-self.min_d, 2)/self.rho[idx] - \
             2.0*self.rel_y[idx]*pow(self.min_d-self.rho[idx]+self.epsilon_d, 2)/pow(self.rho[idx]-self.min_d, 3)/self.rho[idx]
+
+        ## Collision avoidance force is 0.6 rad away from the direction of the normal collision avoidance force
+        # delta[0] = (delta[0]*m.cos(0.6) + delta[1]*m.sin(0.6))
+        # delta[1] = (delta[1]*m.cos(0.6) - delta[0]*m.sin(0.6))
 
         return delta
 
