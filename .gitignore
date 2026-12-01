@@ -2,3 +2,5 @@
 /install
 /log
 .vscode
+/src/open_mrs_py/launch/__pycache__
+/src/open_mrs_py/open_mrs_py/__pycache__
