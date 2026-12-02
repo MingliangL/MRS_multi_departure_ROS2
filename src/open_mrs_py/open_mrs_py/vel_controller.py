@@ -144,15 +144,15 @@ class VelController(Node):
             if (msg.data>>2) == idx:
                 self.work_mode[idx] = msg.data & 0x0003
                 if (msg.data & 0x0003) == Modes.LEAVING.value and self.connection[idx]:
-                    self.mode = Modes.TRANSIENT.value
+                    self.mode |= Modes.TRANSIENT.value
                     # self.l_flag = idx
                     mode_msg.data = self.mode
                     self.mode_pub_.publish(mode_msg)
-                elif (msg.data & 0x0003) == Modes.LEFT.value and self.connection[idx]: 
-                    self.mode = Modes.WORKING.value
-                    # self.l_flag = -1
-                    mode_msg.data = self.mode
-                    self.mode_pub_.publish(mode_msg)
+                # elif (msg.data & 0x0003) == Modes.LEFT.value and self.connection[idx]: 
+                #     self.mode = Modes.WORKING.value
+                #     # self.l_flag = -1
+                #     mode_msg.data = self.mode
+                #     self.mode_pub_.publish(mode_msg)
                 break
         
         # self.get_logger().info(f'Turtlebot{self.self_idx}: {self.mode}')
@@ -202,13 +202,14 @@ class VelController(Node):
             return 
 
         # delta = self.pJpz()
-        delta = self.pFpz()
         
         if self.mode == Modes.WORKING.value: 
+            delta = self.pFpz()
             msg.linear.x = -self.k_v*(delta[0]*m.cos(self.theta) + delta[1]*m.sin(self.theta))
             msg.linear.y = -self.k_v*(delta[1]*m.cos(self.theta) - delta[0]*m.sin(self.theta))
 
         elif self.mode == Modes.TRANSIENT.value: 
+            delta = self.pTpz()
             msg.linear.x = -self.k_v*(delta[0]*m.cos(self.theta) + delta[1]*m.sin(self.theta))
             msg.linear.y = -self.k_v*(delta[1]*m.cos(self.theta) - delta[0]*m.sin(self.theta))
 
@@ -255,6 +256,9 @@ class VelController(Node):
     # Formation cost gradient
     def pFpz(self):
         delta = [0.0, 0.0]
+        if self.mode != Modes.WORKING.value:
+            self.get_logger().error(f"mec_car{self.self_idx}: not in working mode, mode={self.mode}")
+            return delta
 
         for i in range(self.num_robot): 
             # if self.connection[i] == 0 or self.self_idx == i:
@@ -298,6 +302,41 @@ class VelController(Node):
                     delta[1] += pJ2[1]
 
         return delta
+
+
+    # Transient cost gradient to form connected subgraph
+    def pTpz(self): 
+        delta = [0.0, 0.0]
+        if self.mode != Modes.TRANSIENT.value:
+            self.get_logger().error(f"mec_car{self.self_idx}: not in transient mode, mode={self.mode}")
+            return delta
+
+        for i in range(self.num_robot):
+            if self.connection[i] == 0 or self.self_idx == i:
+                continue
+
+            if self.work_mode[i] == Modes.LEAVING.value:
+                neibrs_i = self.get_neighbors_eso(i)
+                if len(neibrs_i) == 0:
+                    continue
+                else:
+                    for ii in neibrs_i:
+                        delta[0] += self.x_h[i]
+                        delta[1] += self.y_h[i]       
+        
+        return delta
+
+
+    def get_neighbors_eso(self, idx):
+        neibrs = []
+        for i in range(self.num_robot):
+            if i == self.self_idx or i == idx:
+                continue
+            dx = self.x_h[i] - self.x_h[idx]
+            dy = self.y_h[i] - self.y_h[idx]
+            if dx**2 + dy**2 <= (self.max_d-self.epsilon)**2:
+                neibrs.append(i)
+        return neibrs
 
 
     def dObserver(self):
@@ -372,6 +411,7 @@ class VelController(Node):
         qw = tf_.transform.rotation.w
         self.theta = self.yaw_from_quat(qx, qy, qz, qw)
 
+        hasLeavingNeibr = False
         for idx, frame in enumerate(self.other_frame):
             if idx == self.self_idx:
                 continue
@@ -394,18 +434,25 @@ class VelController(Node):
 
             self.rho[idx] = math.sqrt(self.rel_x[idx]**2+self.rel_y[idx]**2) 
 
-            if (self.rho[idx] > self.max_d) or self.work_mode[idx]  == Modes.LEFT.value:
+            if (self.rho[idx] > self.max_d) or self.work_mode[idx] == Modes.LEFT.value:
                 self.connection[idx] = 0
-            elif self.rho[idx] <= self.max_d-self.epsilon:
+            elif self.rho[idx] <= self.max_d-self.epsilon and (self.work_mode[idx] == Modes.WORKING.value or self.work_mode[idx] == Modes.TRANSIENT.value):
                 self.connection[idx] = 1
 
-            if self.connection[idx] == 1 and self.work_mode[idx] == Modes.LEAVING.value and \
-            self.mode != Modes.TRANSIENT.value:
-                self.mode = Modes.TRANSIENT.value
-                # self.l_flag = idx
-                mode_msg = Int32()
-                mode_msg.data = self.mode
-                self.mode_pub_.publish(mode_msg)
+            if self.connection[idx] == 1 and self.work_mode[idx] == Modes.LEAVING.value:
+                hasLeavingNeibr = True
+                if self.mode == Modes.WORKING.value:
+                    self.mode = Modes.TRANSIENT.value
+                    # self.l_flag = idx
+                    mode_msg = Int32()
+                    mode_msg.data = self.mode
+                    self.mode_pub_.publish(mode_msg)
+
+        if not hasLeavingNeibr and self.mode == Modes.TRANSIENT.value:
+            self.mode = Modes.WORKING.value
+            mode_msg = Int32()
+            mode_msg.data = self.mode
+            self.mode_pub_.publish(mode_msg)
 
 
     def yaw_from_quat(self, x, y, z, w):
